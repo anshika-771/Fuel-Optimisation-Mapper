@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Fuel-Optimal Route</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+    #page { display: flex; flex-direction: column; height: 100%; }
+    #controls { padding: 10px; background: #1f2937; color: #fff; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    #controls input { padding: 6px 8px; border: 0; border-radius: 4px; min-width: 200px; }
+    #controls button { padding: 6px 14px; border: 0; border-radius: 4px; background: #10b981; color: #fff; cursor: pointer; }
+
+    #main { flex: 1; display: flex; min-height: 0; }
+    #itinerary { width: 340px; overflow-y: auto; background: #f8fafc; border-right: 1px solid #e2e8f0; }
+    #map { flex: 1; }
+
+    #trip-summary { padding: 12px 16px; background: #111827; color: #d1fae5; font-size: 14px; line-height: 1.5; }
+    #trip-summary .total { color: #fff; font-size: 18px; font-weight: 700; }
+
+    .step { padding: 12px 16px; border-bottom: 1px solid #e2e8f0; cursor: pointer; }
+    .step:hover { background: #eef2ff; }
+    .step .head { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+    .badge { background: #10b981; color: #fff; border-radius: 50%; width: 22px; height: 22px; min-width: 22px; display: flex; align-items: center; justify-content: center; font-size: 13px; }
+    .badge.endpoint { background: #2563eb; }
+    .step .sub { color: #475569; font-size: 13px; margin-top: 4px; }
+    .step .buy { color: #047857; font-weight: 600; font-size: 14px; margin-top: 4px; }
+    .err { color: #dc2626; padding: 12px 16px; }
+
+    .stop-num { background:#10b981; color:#fff; border-radius:50%; width:24px; height:24px; display:flex; align-items:center; justify-content:center; font-weight:bold; }
+  </style>
+</head>
+<body>
+<div id="page">
+  <div id="controls">
+    <input id="start" placeholder="Start (e.g. New York, NY)" />
+    <input id="finish" placeholder="Finish (e.g. Los Angeles, CA)" />
+    <button onclick="loadRoute()">Route</button>
+  </div>
+  <div id="main">
+    <div id="itinerary">
+      <div id="trip-summary">Enter a start and finish, then click Route.</div>
+      <div id="steps"></div>
+    </div>
+    <div id="map"></div>
+  </div>
+</div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const map = L.map('map').setView([39.5, -98.35], 4);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+    let layer = L.layerGroup().addTo(map);
+    let stopMarkers = [];
+
+    const qs = new URLSearchParams(location.search);
+    if (qs.get('start')) document.getElementById('start').value = qs.get('start');
+    if (qs.get('finish')) document.getElementById('finish').value = qs.get('finish');
+
+    function money(n) { return '$' + n.toFixed(2); }
+
+    function focusStop(i) {
+      const m = stopMarkers[i];
+      if (!m) return;
+      map.setView(m.getLatLng(), 8);
+      m.openPopup();
+    }
+
+    function renderItinerary(data) {
+      const summary = document.getElementById('trip-summary');
+      summary.innerHTML =
+        `<div class="total">Total fuel cost ${money(data.total_fuel_cost)}</div>` +
+        `${data.total_distance_miles} mi · ${data.num_stops} fuel stops · ` +
+        `${data.total_gallons.toFixed(1)} gal @ ${data.vehicle.mpg} mpg`;
+
+      const steps = document.getElementById('steps');
+      steps.innerHTML = '';
+
+      // Start row
+      steps.insertAdjacentHTML('beforeend',
+        `<div class="step" onclick="map.setView([${data.start.lat},${data.start.lng}],7)">
+           <div class="head"><span class="badge endpoint">A</span> Start</div>
+           <div class="sub">${data.start.label}</div>
+         </div>`);
+
+      // Fuel stops
+      data.fuel_stops.forEach((s, i) => {
+        steps.insertAdjacentHTML('beforeend',
+          `<div class="step" onclick="focusStop(${i})">
+             <div class="head"><span class="badge">${i + 1}</span> ${s.name}</div>
+             <div class="sub">${s.city}, ${s.state} · ${s.price_per_gallon.toFixed(3)}/gal</div>
+             <div class="buy">Fill ${s.gallons.toFixed(1)} gal — costs ${money(s.cost)}</div>
+             <div class="sub">${s.distance_along_miles} mi into the trip · ${s.off_route_miles} mi off-route</div>
+           </div>`);
+      });
+
+      // Finish row
+      steps.insertAdjacentHTML('beforeend',
+        `<div class="step" onclick="map.setView([${data.finish.lat},${data.finish.lng}],7)">
+           <div class="head"><span class="badge endpoint">B</span> Finish</div>
+           <div class="sub">${data.finish.label}</div>
+         </div>`);
+    }
+
+    // Weave the fuel stops into the route polyline so the drawn line visibly
+    // detours to each station and back. Each stop is inserted next to its
+    // closest point on the route (an out-and-back spur), keeping [lng, lat].
+    function weaveStopsIntoRoute(routeCoords, stops) {
+      const insertions = stops.map(s => {
+        let bestIndex = 0, bestDist = Infinity;
+        for (let i = 0; i < routeCoords.length; i++) {
+          const dx = routeCoords[i][0] - s.lng, dy = routeCoords[i][1] - s.lat;
+          const d = dx * dx + dy * dy;
+          if (d < bestDist) { bestDist = d; bestIndex = i; }
+        }
+        return { index: bestIndex, coord: [s.lng, s.lat] };
+      }).sort((a, b) => a.index - b.index);
+
+      const woven = [];
+      let k = 0;
+      for (let i = 0; i < routeCoords.length; i++) {
+        woven.push(routeCoords[i]);
+        while (k < insertions.length && insertions[k].index === i) {
+          woven.push(insertions[k].coord);   // detour out to the station
+          woven.push(routeCoords[i]);        // ...and back to the highway
+          k++;
+        }
+      }
+      return woven;
+    }
+
+    async function loadRoute() {
+      const start = document.getElementById('start').value.trim();
+      const finish = document.getElementById('finish').value.trim();
+      const summary = document.getElementById('trip-summary');
+      document.getElementById('steps').innerHTML = '';
+      if (!start || !finish) { summary.textContent = 'Both start and finish are required.'; return; }
+      summary.textContent = 'Routing…';
+      layer.clearLayers();
+      stopMarkers = [];
+
+      const url = `/api/route/?start=${encodeURIComponent(start)}&finish=${encodeURIComponent(finish)}`;
+      let resp, data;
+      try {
+        resp = await fetch(url);
+        data = await resp.json();
+      } catch (e) {
+        summary.innerHTML = `<span class="err">Request failed: ${e}</span>`;
+        return;
+      }
+      if (!resp.ok) {
+        summary.innerHTML = `<span class="err">${data.error || 'Error'}</span>`;
+        return;
+      }
+
+      // Route line, with the fuel stops woven in so it detours through each
+      // station (GeoJSON is [lng, lat]; Leaflet handles it directly).
+      const wovenRoute = {
+        type: 'LineString',
+        coordinates: weaveStopsIntoRoute(data.route.coordinates, data.fuel_stops)
+      };
+      const routeLayer = L.geoJSON(wovenRoute, { style: { color: '#2563eb', weight: 4 } }).addTo(layer);
+
+      L.marker([data.start.lat, data.start.lng]).addTo(layer).bindPopup(`<b>Start</b><br>${data.start.label}`);
+      L.marker([data.finish.lat, data.finish.lng]).addTo(layer).bindPopup(`<b>Finish</b><br>${data.finish.label}`);
+
+      data.fuel_stops.forEach((s, i) => {
+        const marker = L.marker([s.lat, s.lng], {
+          icon: L.divIcon({ className: '', html: `<div class="stop-num">${i + 1}</div>`, iconSize: [24, 24] })
+        }).addTo(layer).bindPopup(
+          `<b>${i + 1}. ${s.name}</b><br>${s.city}, ${s.state}` +
+          `<br><b>Fill ${s.gallons.toFixed(1)} gal — costs ${money(s.cost)}</b>` +
+          `<br>${s.price_per_gallon.toFixed(3)}/gal · ${s.distance_along_miles} mi in · ${s.off_route_miles} mi off-route`
+        );
+        stopMarkers.push(marker);
+      });
+
+      map.fitBounds(routeLayer.getBounds(), { padding: [30, 30] });
+      renderItinerary(data);
+    }
+
+    if (qs.get('start') && qs.get('finish')) loadRoute();
+  </script>
+</body>
+</html>
